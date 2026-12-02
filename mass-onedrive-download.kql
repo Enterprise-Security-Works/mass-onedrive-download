@@ -1,0 +1,28 @@
+// Run manually in Sentinel or deploy as a Sentinel Analytics Rule (for free) or as an Azure Monitor Alert rule (at a cost). Schedule every 1 or 5 minutes.
+// Once triggered, this query will generate duplicates, because of the sliding window technique. You may want to suppress duplicates in both the KQL query and the rule configuration.
+//
+// Minimum distinct files downloaded by one user within a window. This query uses 90-minute windows, spaced 30 minutes apart, guaranteeing coverage for any 60-minute window.
+let Threshold = 300;
+// Read the last six hours of audit events for full sync and individual file downloads.
+OfficeActivity
+| where TimeGenerated > ago(6h)
+| where Operation in ("FileSyncDownloadedFull", "FileDownloaded")
+| where isnotempty(OfficeObjectId)
+// Assign each event to three overlapping 90-minute windows with starts 30 minutes apart.
+| mv-expand Offset = dynamic([0, 30, 60]) to typeof(long)
+| extend WindowStart = bin(TimeGenerated, 30m) - Offset * 1m
+// For each user and window, estimate distinct files and count all download events.
+// Keep up to 10 sites and 20 file IDs, plus the latest event and ingestion times.
+| summarize
+    UniqueFiles = dcount(OfficeObjectId),
+    DownloadEvents = count(),
+    Sites = make_set(Site_Url, 10),
+    Files = make_set(OfficeObjectId, 20),
+    LatestIngestion = max(ingestion_time()),
+    TimeGenerated = max(TimeGenerated)
+    by UserId, WindowStart
+// Keep qualifying windows and return the one with the most distinct files per user.
+| where UniqueFiles >= Threshold
+| extend WindowEnd = WindowStart + 90m
+| summarize arg_max(UniqueFiles, *) by UserId
+| order by UniqueFiles desc
